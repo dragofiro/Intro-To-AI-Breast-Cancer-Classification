@@ -392,8 +392,7 @@ def main():
         json.dump({"threshold": thr, "target_sensitivity": TARGET_SENSITIVITY,
                    "aggregation_topk_frac": PATIENT_TOPK_FRAC}, f, indent=2)
 
-    # ---- Per-fold report ----
-    print("\n" + "=" * 30 + " RESULTS " + "=" * 30)
+# ---- Per-fold report ----
     rows = []
     for k in range(N_FOLDS):
         o, p = oof[oof.fold == k], pat[pat.fold == k]
@@ -411,30 +410,65 @@ def main():
     report = pd.DataFrame(rows).set_index("fold")
     fold_metrics_path = os.path.join(OUT_DIR, "fold_metrics.csv")
     report.to_csv(fold_metrics_path)
-    print(f"Saved per-fold metrics: {fold_metrics_path}")
-    print(report.round(3).to_string())
-    print("\nmean +/- std across folds")
-    print(pd.DataFrame({"mean": report.mean(), "std": report.std()}).round(3).to_string())
+
+    # ---- Formatted Console Summary ----
+    sep = "=" * 92
+    sub_sep = "-" * 92
+    print(f"\n{sep}")
+    print(f"  CROSS-VALIDATION RESULTS  |  Saved -> {fold_metrics_path}")
+    print(sep)
+    print(
+        f"  {'Fold':<6} {'Img AUC':>8} {'Img Acc':>8} {'Img Sens':>9} {'Img Spec':>9} "
+        f"{'Pat AUC':>8} {'Pat Sens':>9} {'Pat Spec':>9} {'Sub Acc':>8}"
+    )
+    print(f"  {sub_sep}")
+    for k, r in report.iterrows():
+        print(
+            f"  {k:<6} {r['img_auc']:>8.3f} {r['img_acc@0.5']:>7.1%} "
+            f"{r['img_sens@thr']:>8.1%} {r['img_spec@thr']:>8.1%} "
+            f"{r['pat_auc']:>8.3f} {r['pat_sens@thr']:>8.1%} "
+            f"{r['pat_spec@thr']:>8.1%} {r['subtype_acc']:>7.1%}"
+        )
+    print(f"  {sub_sep}")
+    for label, stats in (("Mean", report.mean()), ("± Std", report.std())):
+        print(
+            f"  {label:<6} {stats['img_auc']:>8.3f} {stats['img_acc@0.5']:>7.1%} "
+            f"{stats['img_sens@thr']:>8.1%} {stats['img_spec@thr']:>8.1%} "
+            f"{stats['pat_auc']:>8.3f} {stats['pat_sens@thr']:>8.1%} "
+            f"{stats['pat_spec@thr']:>8.1%} {stats['subtype_acc']:>7.1%}"
+        )
 
     # ---- Pooled out-of-fold, sensitivity-targeted ----
-    print(f"\nTarget patient-level sensitivity {TARGET_SENSITIVITY:.0%} -> threshold {thr:.4f} "
-          f"(chosen on pooled OOF predictions; metrics at this threshold are not independent test results)")
-    for name, d in (("IMAGE", oof), ("PATIENT", pat)):
+    print(f"\n  OPERATING THRESHOLD (Target Patient Sensitivity: {TARGET_SENSITIVITY:.0%})")
+    print(f"  Threshold: {thr:.4f} (chosen on pooled OOF predictions; not an independent test)")
+    print(f"  {sub_sep}")
+    print(f"  {'Level':<10} {'AUC':>7} {'Sensitivity':>12} {'Specificity':>12} {'TN':>6} {'FP':>6} {'FN':>6} {'TP':>6}")
+    print(f"  {sub_sep}")
+    for name, d in (("Image", oof), ("Patient", pat)):
         se, sp, (tn, fp, fn, tp) = sens_spec(d["y"].values, d["p_malignant"].values, thr)
-        print(f"{name:8s} pooled AUC {safe_auc(d['y'], d['p_malignant']):.3f} | "
-              f"sensitivity {se:.3f} | specificity {sp:.3f} | TN {tn} FP {fp} FN {fn} TP {tp}")
+        print(
+            f"  {name:<10} {safe_auc(d['y'], d['p_malignant']):>7.3f} "
+            f"{se:>11.1%} {sp:>11.1%} {tn:>6d} {fp:>6d} {fn:>6d} {tp:>6d}"
+        )
 
     # ---- Where the false negatives come from ----
-    fn_pat = pat[(pat["y"] == 1) & (pat["p_malignant"] < thr)]
+    fn_pat = pat[(pat["y"] == 1) & (pat["p_malignant"] < thr)].sort_values("p_malignant")
+    print(f"\n  MISSED MALIGNANT PATIENTS (False Negatives: {len(fn_pat)})")
+    print(f"  {sub_sep}")
     if len(fn_pat):
-        print("\nMissed malignant patients (false negatives):")
-        print(fn_pat[["patient_id", "subtype", "p_malignant", "n_images"]]
-              .sort_values("p_malignant").round(3).to_string(index=False))
-        print("\nFalse negatives by subtype:")
-        print(fn_pat["subtype"].value_counts().to_string())
+        print(f"  {'Patient ID':<18} {'Subtype':<24} {'Score':>8} {'Cutoff':>8} {'Images':>8}")
+        print(f"  {sub_sep}")
+        for _, r in fn_pat.iterrows():
+            print(
+                f"  {r['patient_id']:<18} {r['subtype']:<24} "
+                f"{r['p_malignant']:>8.3f} {thr:>8.3f} {int(r['n_images']):>8d}"
+            )
+        print("\n  False negatives by subtype:")
+        for subtype, count in fn_pat["subtype"].value_counts().items():
+            print(f"    - {subtype:<24} {count}")
     else:
-        print("\nNo patient-level false negatives at this threshold.")
-
+        print("  No patient-level false negatives at this threshold.")
+    print(f"{sep}\n")
 
 if __name__ == "__main__":
     main()
