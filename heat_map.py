@@ -1,144 +1,476 @@
+"""
+BreaKHis benign/malignant classifier with spatial heatmap attention,
+patient/biopsy-grouped stratified K-fold CV, cached images, TTA,
+and sensitivity-targeted evaluation.
+"""
 import os
+import re
 import glob
-import pandas as pd
-import numpy as np
-import tensorflow as tf
-from sklearn.model_selection import GroupShuffleSplit
-from sklearn.preprocessing import LabelEncoder
+import json
+import math
+import time
 
-DATA_DIR = "BreaKHis_v1/histology_slides/breast"  # Adjust to your base directory
-IMG_HEIGHT, IMG_WIDTH = 224, 224
+import numpy as np
+import pandas as pd
+import keras
+import tensorflow as tf
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import roc_auc_score, confusion_matrix
+from evaluation_metrics import threshold_for_sensitivity
+
+# ============================================================
+# CONFIG
+# ============================================================
+DATA_DIR = "BreaKHis_v1/histology_slides/breast"
+OUT_DIR = "outputs"
+CACHE_PATH = os.path.join("outputs", "images_uint8_224x336.npy")
+
+CROP = 224
+CACHE_H, CACHE_W = 224, 336
 BATCH_SIZE = 32
 
-file_paths = []
-labels = []
-patient_ids = []
+N_FOLDS = 5
+SEED = 42
+GROUP_BY_BIOPSY = True
 
-# Walk through all image files inside nested folders
-for filepath in glob.glob(os.path.join(DATA_DIR, "**/*.png"), recursive=True):
-    parts = os.path.normpath(filepath).split(os.sep)
+BACKBONE_MODE = "custom_cnn"  # "efficientnet" or "custom_cnn"
+HEAD_EPOCHS = 8
+FT_EPOCHS = 20
+UNFREEZE_LAST_N = 40
+HEAD_LR = 1e-3
+FT_LR = 3e-5
+SCRATCH_EPOCHS = 25
+SCRATCH_LR = 5e-4
+WEIGHT_DECAY = 1e-4
+LABEL_SMOOTHING = 0.1
+DROPOUT = 0.4
+L2_HEAD = 1e-4
+SUBTYPE_LOSS_WEIGHT = 0.3
+HEATMAP_SPARSITY_WEIGHT = 1e-4  # tiny L1 penalty to keep attention focused
+EARLY_STOP_PATIENCE = 5
+PATIENT_BALANCED_WEIGHTS = True
+
+TARGET_SENSITIVITY = 0.95
+PATIENT_TOPK_FRAC = 1.0
+USE_MIXED_PRECISION = True
+
+os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+tf.keras.utils.set_random_seed(SEED)
+
+if USE_MIXED_PRECISION and tf.config.list_physical_devices("GPU"):
+    tf.keras.mixed_precision.set_global_policy("mixed_float16")
+    print("Mixed precision enabled.")
+
+
+# ============================================================
+# 1. METADATA
+# ============================================================
+def build_dataframe():
+    rows = []
+    for fp in glob.glob(os.path.join(DATA_DIR, "**/*.png"), recursive=True):
+        parts = os.path.normpath(fp).split(os.sep)
+        try:
+            i = parts.index("SOB")
+            rows.append({
+                "filepath": fp,
+                "tumor_class": parts[i - 1],
+                "subtype": parts[i + 1],
+                "patient_id": parts[i + 2],
+            })
+        except (ValueError, IndexError):
+            continue
+    if not rows:
+        raise RuntimeError(f"No PNGs found under {DATA_DIR}")
+
+    df = pd.DataFrame(rows).sort_values("filepath").reset_index(drop=True)
+    df = df[df["tumor_class"].isin(["benign", "malignant"])].reset_index(drop=True)
+
+    df["y"] = (df["tumor_class"] == "malignant").astype(np.float32)
+    df["subtype_id"] = LabelEncoder().fit_transform(df["subtype"]).astype(np.int32)
+
+    if GROUP_BY_BIOPSY:
+        def biopsy(pid):
+            m = re.search(r"\d+-\d+", pid)
+            return m.group() if m else pid
+        df["group"] = df["patient_id"].map(biopsy)
+    else:
+        df["group"] = df["patient_id"]
+
+    counts = df.groupby("patient_id")["filepath"].transform("count")
+    w = 1.0 / counts
+    df["sample_weight"] = (w / w.mean()).astype(np.float32)
+    return df
+
+
+df = build_dataframe()
+NUM_SUBTYPES = int(df["subtype_id"].nunique())
+print(f"Images: {len(df)} | patients: {df['patient_id'].nunique()} | "
+      f"groups: {df['group'].nunique()} | subtypes: {NUM_SUBTYPES}")
+
+
+# ============================================================
+# 2. IMAGE CACHE & TF.DATA PIPELINES
+# ============================================================
+def _load_and_resize(path):
+    img = tf.io.decode_png(tf.io.read_file(path), channels=3)
+    img = tf.image.resize(img, [CACHE_H, CACHE_W], antialias=True)
+    return tf.cast(tf.round(tf.clip_by_value(img, 0.0, 255.0)), tf.uint8)
+
+
+def build_or_load_cache(paths):
+    t0 = time.perf_counter()
+    if os.path.exists(CACHE_PATH):
+        arr = np.load(CACHE_PATH, mmap_mode="r")
+        if arr.shape[0] == len(paths):
+            print(f"Loaded image cache: {CACHE_PATH} {arr.shape} ({time.perf_counter() - t0:.2f}s)")
+            return arr
+        print("Cache size mismatch; rebuilding.")
+
+    print("Building image cache (one-time cost)...")
+    ds = (tf.data.Dataset.from_tensor_slices(paths)
+          .map(_load_and_resize, num_parallel_calls=tf.data.AUTOTUNE)
+          .batch(64)
+          .prefetch(tf.data.AUTOTUNE))
+    arr = np.concatenate(list(ds.as_numpy_iterator()), axis=0)
+    np.save(CACHE_PATH, arr)
+    print(f"Saved cache: {CACHE_PATH} {arr.shape} in {time.perf_counter() - t0:.2f}s")
+    return np.load(CACHE_PATH, mmap_mode="r")
+
+
+IMAGES = build_or_load_cache(df["filepath"].values)
+Y_MAL = tf.constant(df["y"].values.reshape(-1, 1), tf.float32)
+Y_SUB = tf.constant(df["subtype_id"].values, tf.int32)
+W_ALL = tf.constant(df["sample_weight"].values, tf.float32)
+CENTER_OFFSET = (CACHE_W - CROP) // 2
+
+
+def _fetch(i):
+    img = tf.numpy_function(lambda j: np.ascontiguousarray(IMAGES[j]), [i], tf.uint8)
+    img.set_shape([CACHE_H, CACHE_W, 3])
+    return img
+
+
+def _augment(img):
+    img = tf.image.random_crop(img, [CROP, CROP, 3])
+    img = tf.cast(img, tf.float32)
+    img = tf.image.rot90(img, k=tf.random.uniform([], 0, 4, dtype=tf.int32))
+    img = tf.image.random_flip_left_right(img)
+    img = tf.image.random_flip_up_down(img)
+    img = tf.image.random_brightness(img, 20.0)
+    img = tf.image.random_contrast(img, 0.8, 1.2)
+    img = tf.image.random_saturation(img, 0.8, 1.2)
+    img = tf.image.random_hue(img, 0.04)
+    return tf.clip_by_value(img, 0.0, 255.0)
+
+
+def _center(img):
+    img = tf.image.crop_to_bounding_box(img, 0, CENTER_OFFSET, CROP, CROP)
+    return tf.cast(img, tf.float32)
+
+
+def make_ds(idx, training):
+    ds = tf.data.Dataset.from_tensor_slices(idx.astype(np.int64))
+    if training:
+        ds = ds.shuffle(len(idx), seed=SEED, reshuffle_each_iteration=True)
+
+    def fn(i):
+        img = _fetch(i)
+        img = _augment(img) if training else _center(img)
+        labels = {"malignant": Y_MAL[i], "subtype": Y_SUB[i]}
+        if training and PATIENT_BALANCED_WEIGHTS:
+            return img, labels, W_ALL[i]
+        return img, labels
+
+    return ds.map(fn, num_parallel_calls=tf.data.AUTOTUNE).batch(BATCH_SIZE).prefetch(tf.data.AUTOTUNE)
+
+
+# ============================================================
+# 3. HEATMAP ATTENTION MODEL
+# ============================================================
+class SpatialStatsLayer(tf.keras.layers.Layer):
+    def call(self, x):
+        avg_pool = keras.ops.mean(x, axis=-1, keepdims=True)
+        max_pool = keras.ops.max(x, axis=-1, keepdims=True)
+        return keras.ops.concatenate([avg_pool, max_pool], axis=-1)
+
+
+class HeatmapSparsityLoss(tf.keras.layers.Layer):
+    def __init__(self, weight, **kwargs):
+        super().__init__(**kwargs)
+        self.weight = weight
+
+    def call(self, heatmap):
+        if self.weight > 0:
+            loss = keras.ops.mean(keras.ops.cast(heatmap, "float32")) * self.weight
+            self.add_loss(loss)
+        return heatmap
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg["weight"] = self.weight
+        return cfg
+
+
+def _spatial_heatmap_head(feat_map):
+    """Produces a spatial attention map in [0, 1] and pools weighted features."""
+    spatial_stats = SpatialStatsLayer(name="spatial_stats")(feat_map)
+
+    heatmap = tf.keras.layers.Conv2D(
+        1, kernel_size=3, padding="same", activation="sigmoid", name="spatial_heatmap"
+    )(spatial_stats)
+
+    if HEATMAP_SPARSITY_WEIGHT > 0:
+        heatmap = HeatmapSparsityLoss(
+            HEATMAP_SPARSITY_WEIGHT, name="heatmap_sparsity_loss"
+        )(heatmap)
+
+    hm_cast = keras.ops.cast(heatmap, feat_map.dtype)
+    weighted = tf.keras.layers.Multiply(name="heatmap_weighted_features")([feat_map, hm_cast])
+    pooled = tf.keras.layers.GlobalAveragePooling2D()(weighted)
+    return pooled, heatmap
+
+def build_heatmap_model():
+    inputs = tf.keras.Input(shape=(CROP, CROP, 3))  # raw [0, 255]
+    base = None
+
+    if BACKBONE_MODE == "efficientnet":
+        base = tf.keras.applications.EfficientNetB0(
+            include_top=False, weights="imagenet", input_shape=(CROP, CROP, 3)
+        )
+        base.trainable = False
+        feat = base(inputs, training=False)
+    else:
+        x = tf.keras.layers.Rescaling(1.0 / 255.0)(inputs)
+        for filters in (32, 64, 128, 256):
+            x = tf.keras.layers.Conv2D(filters, 3, padding="same", use_bias=False)(x)
+            x = tf.keras.layers.BatchNormalization()(x)
+            x = tf.keras.layers.Activation("relu")(x)
+            x = tf.keras.layers.MaxPooling2D(2)(x)
+        feat = x
+
+    pooled, heatmap = _spatial_heatmap_head(feat)
+    h = tf.keras.layers.Dropout(DROPOUT)(pooled)
+    reg = tf.keras.regularizers.l2(L2_HEAD)
+
+    mal = tf.keras.layers.Dense(
+        1, activation="sigmoid", kernel_regularizer=reg, name="malignant", dtype="float32"
+    )(h)
+    sub = tf.keras.layers.Dense(
+        NUM_SUBTYPES, activation="softmax", kernel_regularizer=reg, name="subtype", dtype="float32"
+    )(h)
+
+    model = tf.keras.Model(inputs, {"malignant": mal, "subtype": sub})
+    heatmap_model = tf.keras.Model(inputs, heatmap, name="spatial_heatmap_extractor")
+    return model, base, heatmap_model
+
+
+def make_optimizer(lr):
+    opt = tf.keras.optimizers.AdamW(learning_rate=lr, weight_decay=WEIGHT_DECAY)
     try:
-        sob_index = parts.index("SOB")
-        class_label = parts[sob_index + 1]
-        patient_id = parts[sob_index + 2]
-        
-        file_paths.append(filepath)
-        labels.append(class_label)
-        patient_ids.append(patient_id)
-    except (ValueError, IndexError):
-        continue
+        opt.exclude_from_weight_decay(var_names=["bias", "beta", "gamma"])
+    except Exception:
+        pass
+    return opt
 
-df = pd.DataFrame({
-    'filepath': file_paths,
-    'label': labels,
-    'patient_id': patient_ids
-})
 
-print(f"Total images found: {len(df)}")
-print(f"Classes found ({len(df['label'].unique())}): {df['label'].unique()}")
+def compile_model(model, lr):
+    model.compile(
+        optimizer=make_optimizer(lr),
+        loss={
+            "malignant": tf.keras.losses.BinaryCrossentropy(label_smoothing=LABEL_SMOOTHING),
+            "subtype": tf.keras.losses.SparseCategoricalCrossentropy(),
+        },
+        loss_weights={"malignant": 1.0, "subtype": SUBTYPE_LOSS_WEIGHT},
+        metrics={
+            "malignant": [
+                tf.keras.metrics.AUC(name="auc"),
+                tf.keras.metrics.Recall(name="recall"),
+            ],
+            "subtype": [tf.keras.metrics.SparseCategoricalAccuracy(name="acc")],
+        },
+    )
 
-# Encode categorical labels to integers
-label_encoder = LabelEncoder()
-df['label_encoded'] = label_encoder.fit_transform(df['label'])
-num_classes = len(label_encoder.classes_)
 
-# ==========================================
-# 2. PATIENT-LEVEL TRAIN / VALIDATION SPLIT
-# ==========================================
-gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
-train_idx, val_idx = next(gss.split(df, groups=df['patient_id']))
+def unfreeze_top(base, n):
+    base.trainable = True
+    for layer in base.layers[:-n]:
+        layer.trainable = False
+    for layer in base.layers:
+        if isinstance(layer, tf.keras.layers.BatchNormalization):
+            layer.trainable = False
 
-train_df = df.iloc[train_idx].reset_index(drop=True)
-val_df = df.iloc[val_idx].reset_index(drop=True)
 
-print(f"Train samples: {len(train_df)} | Val samples: {len(val_df)}")
+def early_stop():
+    return tf.keras.callbacks.EarlyStopping(
+        monitor="val_malignant_auc",
+        mode="max",
+        patience=EARLY_STOP_PATIENCE,
+        restore_best_weights=True,
+        verbose=1,
+    )
 
-# ==========================================
-# 3. TF.DATA PIPELINE CREATION
-# ==========================================
-def parse_image(filepath, label):
-    image = tf.io.read_file(filepath)
-    image = tf.image.decode_png(image, channels=3)
-    image = tf.image.resize(image, [IMG_HEIGHT, IMG_WIDTH])
-    image = tf.cast(image, tf.float32) / 255.0  # Normalize to [0, 1]
-    return image, label
 
-def build_dataset(dataframe, is_training=True):
-    paths = dataframe['filepath'].values
-    labels = dataframe['label_encoded'].values
-    
-    dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
-    if is_training:
-        dataset = dataset.shuffle(buffer_size=len(dataframe))
-    
-    dataset = dataset.map(parse_image, num_parallel_calls=tf.data.AUTOTUNE)
-    dataset = dataset.batch(BATCH_SIZE)
-    dataset = dataset.prefetch(buffer_size=tf.data.AUTOTUNE)
-    return dataset
+# ============================================================
+# 4. TTA INFERENCE & METRICS
+# ============================================================
+def _make_forward_fn(model):
+    @tf.function(reduce_retracing=True)
+    def forward(x):
+        out = model(x, training=False)
+        return tf.cast(out["malignant"], tf.float32), tf.cast(out["subtype"], tf.float32)
+    return forward
 
-train_ds = build_dataset(train_df, is_training=True)
-val_ds = build_dataset(val_df, is_training=False)
 
-# ==========================================
-# 4. HEATMAP / SPATIAL ATTENTION MODEL
-# ==========================================
-data_augmentation = tf.keras.Sequential([
-    tf.keras.layers.RandomFlip("horizontal_and_vertical"),
-    tf.keras.layers.RandomRotation(0.2),
-    tf.keras.layers.RandomZoom(0.1),
-])
+def predict_tta(model, idx, batch=64):
+    offsets = sorted({0, CENTER_OFFSET, CACHE_W - CROP})
+    forward = _make_forward_fn(model)
+    p_mal, p_sub = [], []
+    for s in range(0, len(idx), batch):
+        sub_idx = idx[s:s + batch]
+        chunk = np.asarray(IMAGES[np.sort(sub_idx)])
+        order = np.argsort(np.argsort(sub_idx))
+        chunk = chunk[order].astype(np.float32)
+        pm = np.zeros((len(chunk), 1), dtype=np.float32)
+        ps = np.zeros((len(chunk), NUM_SUBTYPES), dtype=np.float32)
+        n = 0
+        for off in offsets:
+            view = chunk[:, :CROP, off:off + CROP, :]
+            for v in (view, view[:, :, ::-1], view[:, ::-1]):
+                out_mal, out_sub = forward(
+                    tf.convert_to_tensor(np.ascontiguousarray(v), dtype=tf.float32)
+                )
+                pm += out_mal.numpy()
+                ps += out_sub.numpy()
+                n += 1
+        p_mal.append((pm / n).ravel())
+        p_sub.append(ps / n)
+    return np.concatenate(p_mal), np.concatenate(p_sub, axis=0)
 
-inputs = tf.keras.Input(shape=(IMG_HEIGHT, IMG_WIDTH, 3))
-x = data_augmentation(inputs)
 
-# Feature extraction backbone
-x = tf.keras.layers.Conv2D(32, (3, 3), padding='same', activation='relu')(x)
-x = tf.keras.layers.BatchNormalization()(x)
-x = tf.keras.layers.MaxPooling2D((2, 2))(x)
+def safe_auc(y, p):
+    return roc_auc_score(y, p) if len(np.unique(y)) == 2 else float("nan")
 
-x = tf.keras.layers.Conv2D(64, (3, 3), padding='same', activation='relu')(x)
-x = tf.keras.layers.BatchNormalization()(x)
-x = tf.keras.layers.MaxPooling2D((2, 2))(x)
 
-x = tf.keras.layers.Conv2D(128, (3, 3), padding='same', activation='relu')(x)
-x = tf.keras.layers.BatchNormalization()(x)
-x = tf.keras.layers.MaxPooling2D((2, 2))(x)
+def agg_patient(series):
+    v = np.sort(series.values)[::-1]
+    k = max(1, math.ceil(PATIENT_TOPK_FRAC * len(v)))
+    return v[:k].mean()
 
-x = tf.keras.layers.Conv2D(256, (3, 3), padding='same', activation='relu')(x)
-x = tf.keras.layers.BatchNormalization()(x)
 
-# Spatial Attention / Heatmap Subnetwork
-# Generates a 1-channel spatial attention map (heatmap) with values in [0, 1]
-heatmap = tf.keras.layers.Conv2D(1, (1, 1), activation='sigmoid', name='spatial_heatmap')(x)
+def sens_spec(y, p, thr):
+    pred = (p >= thr).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
+    sens = tp / (tp + fn) if (tp + fn) else float("nan")
+    spec = tn / (tn + fp) if (tn + fp) else float("nan")
+    return sens, spec, (tn, fp, fn, tp)
 
-# Weight feature maps using the learned heatmap
-weighted_features = tf.keras.layers.Multiply()([x, heatmap])
 
-# Global pooling on the attention-weighted features
-x = tf.keras.layers.GlobalAveragePooling2D()(weighted_features)
-x = tf.keras.layers.Dropout(0.4)(x)
-outputs = tf.keras.layers.Dense(num_classes, activation='softmax')(x)
+# ============================================================
+# 5. CROSS-VALIDATION LOOP
+# ============================================================
+def run_fold(fold, train_idx, val_idx):
+    tf.keras.backend.clear_session()
+    tf.keras.utils.set_random_seed(SEED + fold)
 
-model = tf.keras.Model(inputs=inputs, outputs=outputs)
+    train_ds, val_ds = make_ds(train_idx, True), make_ds(val_idx, False)
+    steps = math.ceil(len(train_idx) / BATCH_SIZE)
+    model, base, _ = build_heatmap_model()
 
-model.compile(
-    optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
-    loss=tf.keras.losses.SparseCategoricalCrossentropy(),
-    metrics=['accuracy']
-)
+    if BACKBONE_MODE == "efficientnet" and base is not None:
+        compile_model(model, HEAD_LR)
+        model.fit(
+            train_ds, validation_data=val_ds, epochs=HEAD_EPOCHS,
+            callbacks=[early_stop()], verbose=2,
+        )
+        unfreeze_top(base, UNFREEZE_LAST_N)
+        schedule = tf.keras.optimizers.schedules.CosineDecay(
+            FT_LR, FT_EPOCHS * steps, alpha=0.05
+        )
+        compile_model(model, schedule)
+        model.fit(
+            train_ds, validation_data=val_ds, epochs=FT_EPOCHS,
+            callbacks=[early_stop()], verbose=2,
+        )
+    else:
+        schedule = tf.keras.optimizers.schedules.CosineDecay(
+            SCRATCH_LR, SCRATCH_EPOCHS * steps, alpha=0.05
+        )
+        compile_model(model, schedule)
+        model.fit(
+            train_ds, validation_data=val_ds, epochs=SCRATCH_EPOCHS,
+            callbacks=[early_stop()], verbose=2,
+        )
 
-model.summary()
+    model.save(os.path.join(OUT_DIR, f"fold{fold}_best.keras"))
+    p_mal, p_sub = predict_tta(model, val_idx)
 
-# ==========================================
-# 5. TRAIN MODEL
-# ==========================================
-epochs = 15
-history = model.fit(
-    train_ds,
-    validation_data=val_ds,
-    epochs=epochs
-)
+    out = df.iloc[val_idx][["filepath", "patient_id", "group", "subtype", "tumor_class", "y"]].copy()
+    out["fold"] = fold
+    out["p_malignant"] = p_mal
+    out["pred_subtype"] = p_sub.argmax(axis=1)
+    out["subtype_id"] = df["subtype_id"].values[val_idx]
+    return out
 
-# Save in modern .keras format
-model.save("breakhis_heatmap_classifier.keras")
-print("Heatmap model training complete and saved.")
+
+def main():
+    skf = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+    splits = list(skf.split(df, df["subtype_id"], groups=df["group"]))
+
+    results = []
+    for k, (tr, va) in enumerate(splits):
+        assert set(df.iloc[tr]["group"]).isdisjoint(df.iloc[va]["group"]), "group leakage!"
+        results.append(run_fold(k, tr, va))
+
+    oof = pd.concat(results, ignore_index=True)
+    oof.to_csv(os.path.join(OUT_DIR, "oof_predictions.csv"), index=False)
+
+    pat = (
+        oof.groupby(["fold", "patient_id", "subtype", "tumor_class"])
+        .agg(
+            y=("y", "first"),
+            p_malignant=("p_malignant", agg_patient),
+            n_images=("y", "size"),
+        )
+        .reset_index()
+    )
+    pat.to_csv(os.path.join(OUT_DIR, "patient_predictions.csv"), index=False)
+
+    thr = threshold_for_sensitivity(
+        pat["y"].values, pat["p_malignant"].values, TARGET_SENSITIVITY
+    )
+    with open(os.path.join(OUT_DIR, "threshold.json"), "w") as f:
+        json.dump(
+            {
+                "threshold": thr,
+                "target_sensitivity": TARGET_SENSITIVITY,
+                "aggregation_topk_frac": PATIENT_TOPK_FRAC,
+            },
+            f,
+            indent=2,
+        )
+
+    rows = []
+    for k in range(N_FOLDS):
+        o, p = oof[oof.fold == k], pat[pat.fold == k]
+        se_i, sp_i, _ = sens_spec(o["y"].values, o["p_malignant"].values, thr)
+        se_p, sp_p, _ = sens_spec(p["y"].values, p["p_malignant"].values, thr)
+        rows.append({
+            "fold": k,
+            "img_auc": safe_auc(o["y"], o["p_malignant"]),
+            "img_acc@0.5": ((o["p_malignant"] >= 0.5) == (o["y"] == 1)).mean(),
+            "img_sens@thr": se_i,
+            "img_spec@thr": sp_i,
+            "pat_auc": safe_auc(p["y"], p["p_malignant"]),
+            "pat_sens@thr": se_p,
+            "pat_spec@thr": sp_p,
+            "subtype_acc": (o["pred_subtype"] == o["subtype_id"]).mean(),
+        })
+    report = pd.DataFrame(rows).set_index("fold")
+    report.to_csv(os.path.join(OUT_DIR, "fold_metrics.csv"))
+    print(report.round(4))
+
+
+if __name__ == "__main__":
+    main()
