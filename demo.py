@@ -1,18 +1,44 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import random
+import tempfile
 import tkinter as tk
 from tkinter import ttk
+import zipfile
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
 import keras
 import numpy as np
 from PIL import Image, ImageTk
+import tensorflow as tf
+
+try:
+    tf.config.threading.set_intra_op_parallelism_threads(4)
+    tf.config.threading.set_inter_op_parallelism_threads(1)
+except RuntimeError:
+    pass
 
 IMG_SIZE = (224, 224)
 VIEW_SIZE = (336, 336)
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+OUTPUTS_DIR = Path("outputs")
 DEFAULT_DATA_DIR = Path("BreaKHis_v1/histology_slides/breast")
+DEFAULT_THRESHOLD_FILE = OUTPUTS_DIR / "threshold.json"
+DEFAULT_MIN_MODELS = [
+    OUTPUTS_DIR / "fold4_best.keras",
+    OUTPUTS_DIR / "fold4_best_hm.keras",
+]
+ALL_FOLD_MODELS = [
+    OUTPUTS_DIR / f"fold{fold}_{suffix}.keras"
+    for fold in range(5)
+    for suffix in ("best", "best_hm")
+]
 
 SUBTYPE_NAMES = [
     "adenosis",
@@ -25,8 +51,18 @@ SUBTYPE_NAMES = [
     "tubular_adenoma",
 ]
 
+MALIGNANT_SUBTYPES = {
+    "ductal_carcinoma",
+    "lobular_carcinoma",
+    "mucinous_carcinoma",
+    "papillary_carcinoma",
+}
+
 
 class SpatialStatsLayer(keras.layers.Layer):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
     def call(self, x):
         avg_pool = keras.ops.mean(x, axis=-1, keepdims=True)
         max_pool = keras.ops.max(x, axis=-1, keepdims=True)
@@ -50,8 +86,88 @@ class HeatmapSparsityLoss(keras.layers.Layer):
         return cfg
 
 
+def build_base_model(num_classes: int = 8) -> keras.Model:
+    inputs = keras.Input(shape=(*IMG_SIZE, 3), name="input_layer")
+    base = keras.applications.EfficientNetB0(
+        include_top=False,
+        weights=None,
+        input_shape=(*IMG_SIZE, 3),
+        name="efficientnetb0",
+    )
+    x = base(inputs, training=False)
+    x = keras.layers.GlobalAveragePooling2D()(x)
+    outputs = keras.layers.Dense(num_classes, activation="softmax")(x)
+    return keras.Model(inputs, outputs, name="base_classifier")
+
+
+def build_heatmap_model(num_classes: int = 8) -> keras.Model:
+    inputs = keras.Input(shape=(*IMG_SIZE, 3), name="input_layer")
+    base = keras.applications.EfficientNetB0(
+        include_top=False,
+        weights=None,
+        input_shape=(*IMG_SIZE, 3),
+        name="efficientnetb0",
+    )
+    feat = base(inputs, training=False)
+    stats = SpatialStatsLayer(name="spatial_stats")(feat)
+    hm = keras.layers.Conv2D(1, 1, activation="sigmoid", padding="same", name="heatmap_conv")(stats)
+    hm = HeatmapSparsityLoss(name="heatmap_sparsity")(hm)
+    pooled = keras.layers.GlobalAveragePooling2D()(feat * hm)
+    outputs = keras.layers.Dense(num_classes, activation="softmax")(pooled)
+    return keras.Model(inputs, outputs, name="heatmap_classifier")
+
+
+def extract_weights_to_temp(keras_path: Path, tmp_dir: Path) -> Path:
+    if not keras_path.exists():
+        raise FileNotFoundError(f"Model file not found: {keras_path}")
+    target = tmp_dir / f"{keras_path.stem}_{abs(hash(str(keras_path.resolve())))}.weights.h5"
+    if not target.exists():
+        with zipfile.ZipFile(keras_path, "r") as zf:
+            if "model.weights.h5" not in zf.namelist():
+                raise KeyError(f"'model.weights.h5' not found inside {keras_path}")
+            with zf.open("model.weights.h5") as src, open(target, "wb") as dst:
+                dst.write(src.read())
+    return target
+
+
+def load_fast_runners(model_paths: list[Path]) -> tuple[list[tuple[str, object]], tempfile.TemporaryDirectory]:
+    """Extract weights in parallel, build graphs, and compile @tf.function forward passes."""
+    tmp_ctx = tempfile.TemporaryDirectory()
+    tmp_dir = Path(tmp_ctx.name)
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(model_paths)))) as pool:
+        weight_files = list(pool.map(lambda p: extract_weights_to_temp(p, tmp_dir), model_paths))
+
+    dummy = tf.zeros((1, *IMG_SIZE, 3), dtype=tf.float32)
+    runners = []
+    for mp, wf in zip(model_paths, weight_files):
+        is_hm = "_hm" in mp.stem.lower()
+        model = build_heatmap_model() if is_hm else build_base_model()
+        model.load_weights(wf, skip_mismatch=True)
+
+        @tf.function(input_signature=[tf.TensorSpec(shape=(1, *IMG_SIZE, 3), dtype=tf.float32)])
+        def infer_fn(x, m=model):
+            return m(x, training=False)
+
+        _ = infer_fn(dummy)
+        runners.append((mp.name, infer_fn))
+
+    return runners, tmp_ctx
+
+
+def load_default_threshold(threshold_path: Path, fallback: float = 0.5) -> float:
+    if threshold_path.exists():
+        try:
+            data = json.loads(threshold_path.read_text(encoding="utf-8"))
+            for key in ("threshold", "best_threshold", "optimal_threshold"):
+                if key in data and isinstance(data[key], (int, float)):
+                    return float(data[key])
+        except Exception:
+            pass
+    return fallback
+
+
 def parse_breakhis_path(path: Path) -> dict | None:
-    """Extract tumor_class, subtype, and patient_id from BreaKHis SOB/... layout."""
     parts = list(path.parts)
     if "SOB" in parts:
         idx = parts.index("SOB")
@@ -67,7 +183,6 @@ def parse_breakhis_path(path: Path) -> dict | None:
                     "patient_id": patient_id,
                 }
 
-    # Fallback if a subset folder only includes benign/malignant in parent names
     lower_parts = {p.lower() for p in parts[:-1]}
     if "malignant" in lower_parts:
         return {
@@ -88,6 +203,8 @@ def parse_breakhis_path(path: Path) -> dict | None:
 
 def collect_breakhis_images(img_dir: Path, shuffle: bool = False, seed: int = 42) -> list[dict]:
     items = []
+    if not img_dir.exists():
+        return items
     for root, _, files in os.walk(img_dir):
         for fname in sorted(files):
             p = Path(root) / fname
@@ -102,114 +219,124 @@ def collect_breakhis_images(img_dir: Path, shuffle: bool = False, seed: int = 42
     return items
 
 
-def load_keras_models(model_paths: list[Path]) -> list[tuple[str, keras.Model]]:
-    custom_objs = {
-        "SpatialStatsLayer": SpatialStatsLayer,
-        "HeatmapSparsityLoss": HeatmapSparsityLoss,
-    }
-    loaded = []
-    for mp in model_paths:
-        if not mp.exists():
-            raise FileNotFoundError(f"Model file not found: {mp}")
-        model = keras.saving.load_model(mp, custom_objects=custom_objs, compile=False)
-        loaded.append((mp.name, model))
-    return loaded
-
-
-def preprocess_scan(img_path: Path) -> tuple[Image.Image, np.ndarray]:
+def preprocess_scan(img_path: Path) -> tuple[Image.Image, tf.Tensor]:
     with Image.open(img_path) as img:
         rgb = img.convert("RGB").resize(IMG_SIZE, Image.Resampling.BILINEAR)
-    arr = np.asarray(rgb, dtype=np.float32)
-    return rgb, np.expand_dims(arr, axis=0)
+    arr = np.asarray(rgb, dtype=np.float32)[None, ...]
+    return rgb, tf.convert_to_tensor(arr, dtype=tf.float32)
 
 
-def evaluate_model_on_scan(
-    model: keras.Model,
-    batch: np.ndarray,
+def evaluate_runner_on_scan(
+    runner,
+    batch: tf.Tensor,
     true_tumor_class: str,
-    true_subtype: str,
     threshold: float = 0.5,
-) -> tuple[str, bool | None]:
-    """Return (summary_text, is_correct_or_none) for any supported model output shape."""
-    raw_out = model(batch, training=False)
+) -> tuple[str, bool]:
+    """Always resolve a model's output into a clear MALIGNANT vs BENIGN decision."""
+    raw_out = runner(batch)
 
-    # Multi-head output dict like {"malignant": ..., "subtype": ...}
     if isinstance(raw_out, dict):
         details = []
-        is_correct = None
+        pred_bin = None
 
         if "malignant" in raw_out:
-            p_mal = float(np.asarray(raw_out["malignant"]).reshape(-1)[0])
+            p_mal = float(raw_out["malignant"].numpy().reshape(-1)[0])
             pred_bin = "malignant" if p_mal >= threshold else "benign"
             conf = p_mal if pred_bin == "malignant" else (1.0 - p_mal)
-            is_correct = pred_bin == true_tumor_class
             details.append(f"{pred_bin.upper()} ({conf * 100:.1f}%, p_mal={p_mal:.2f})")
 
         if "subtype" in raw_out:
-            sub_probs = np.asarray(raw_out["subtype"]).reshape(-1)
+            sub_probs = raw_out["subtype"].numpy().reshape(-1)
             sub_idx = int(np.argmax(sub_probs))
             sub_name = SUBTYPE_NAMES[sub_idx] if sub_idx < len(SUBTYPE_NAMES) else f"subtype_{sub_idx}"
+            if pred_bin is None:
+                p_mal = float(
+                    sum(
+                        sub_probs[i]
+                        for i, name in enumerate(SUBTYPE_NAMES[: len(sub_probs)])
+                        if name in MALIGNANT_SUBTYPES
+                    )
+                )
+                pred_bin = "malignant" if p_mal >= threshold else "benign"
+                conf = p_mal if pred_bin == "malignant" else (1.0 - p_mal)
+                details.append(f"{pred_bin.upper()} ({conf * 100:.1f}%, p_mal={p_mal:.2f})")
             details.append(f"subtype: {sub_name} ({sub_probs[sub_idx] * 100:.1f}%)")
 
-        return " | ".join(details) if details else "Unknown dict output", is_correct
+        if pred_bin is None:
+            return "Unknown dict output", False
+        return " | ".join(details), pred_bin == true_tumor_class
 
-    arr = np.asarray(raw_out).reshape(-1)
+    arr = raw_out.numpy().reshape(-1)
 
-    # Binary sigmoid output
+    # Single sigmoid probability p(malignant)
     if arr.size == 1:
         p_mal = float(arr[0])
         pred_bin = "malignant" if p_mal >= threshold else "benign"
         conf = p_mal if pred_bin == "malignant" else (1.0 - p_mal)
-        is_correct = pred_bin == true_tumor_class
-        return f"{pred_bin.upper()} ({conf * 100:.1f}%, p_mal={p_mal:.2f})", is_correct
+        return f"{pred_bin.upper()} ({conf * 100:.1f}%, p_mal={p_mal:.2f})", pred_bin == true_tumor_class
 
-    # Softmax output (either 2 binary classes or 8 BreaKHis subtypes)
-    pred_idx = int(np.argmax(arr))
-    conf = float(arr[pred_idx]) * 100.0
+    # 2-class softmax [p(benign), p(malignant)]
     if arr.size == 2:
-        pred_bin = "benign" if pred_idx == 0 else "malignant"
-        return f"{pred_bin.upper()} ({conf:.1f}%)", pred_bin == true_tumor_class
+        p_mal = float(arr[1])
+        pred_bin = "malignant" if p_mal >= threshold else "benign"
+        conf = p_mal if pred_bin == "malignant" else (1.0 - p_mal)
+        return f"{pred_bin.upper()} ({conf * 100:.1f}%, p_mal={p_mal:.2f})", pred_bin == true_tumor_class
 
-    pred_sub = SUBTYPE_NAMES[pred_idx] if pred_idx < len(SUBTYPE_NAMES) else f"class_{pred_idx}"
-    # If ground truth subtype matches known subtypes, check subtype match; otherwise check malignant vs benign
-    if true_subtype in SUBTYPE_NAMES:
-        return f"{pred_sub} ({conf:.1f}%)", pred_sub == true_subtype
-    return f"{pred_sub} ({conf:.1f}%)", None
+    # 8-class subtype softmax -> aggregate malignant subtype probabilities + top subtype
+    p_mal = float(
+        sum(
+            arr[i]
+            for i, name in enumerate(SUBTYPE_NAMES[: len(arr)])
+            if name in MALIGNANT_SUBTYPES
+        )
+    )
+    pred_bin = "malignant" if p_mal >= threshold else "benign"
+    bin_conf = p_mal if pred_bin == "malignant" else (1.0 - p_mal)
+
+    sub_idx = int(np.argmax(arr))
+    pred_sub = SUBTYPE_NAMES[sub_idx] if sub_idx < len(SUBTYPE_NAMES) else f"class_{sub_idx}"
+    sub_conf = float(arr[sub_idx]) * 100.0
+
+    summary = (
+        f"{pred_bin.upper()} ({bin_conf * 100:.1f}%, p_mal={p_mal:.2f}) | "
+        f"subtype: {pred_sub} ({sub_conf:.1f}%)"
+    )
+    return summary, pred_bin == true_tumor_class
 
 
 class BreakHisDemoApp:
     def __init__(
         self,
         root: tk.Tk,
-        models: list[tuple[str, keras.Model]],
+        runners: list[tuple[str, object]],
+        tmp_ctx: tempfile.TemporaryDirectory,
         items: list[dict],
         threshold: float = 0.5,
     ):
         self.root = root
         self.root.title("BreaKHis Classifier Demo")
-        self.models = models
+        self.runners = runners
+        self._tmp_ctx = tmp_ctx
         self.items = items
         self.threshold = threshold
         self.idx = 0
         self.photo = None
 
-        # Header
         top_frame = ttk.Frame(root, padding=(12, 10, 12, 4))
         top_frame.pack(fill=tk.X)
         ttk.Label(
             top_frame,
-            text=f"Loaded Classifiers: {len(self.models)}",
+            text=f"Loaded Classifiers: {len(self.runners)}  |  Threshold: {self.threshold:.2f}",
             font=("TkDefaultFont", 10, "bold"),
         ).pack(side=tk.LEFT)
         self.progress_var = tk.StringVar()
         ttk.Label(top_frame, textvariable=self.progress_var).pack(side=tk.RIGHT)
 
-        # Scan image + metadata
         content_frame = ttk.Frame(root, padding=12)
         content_frame.pack(fill=tk.BOTH, expand=True)
 
         left_frame = ttk.Frame(content_frame)
-        left_frame.pack(side=tk.LEFT, padx=(0, 14))
+        left_frame.pack(side=tk.LEFT, padx=(0, 14), anchor=tk.N)
 
         self.img_label = ttk.Label(left_frame)
         self.img_label.pack()
@@ -222,22 +349,23 @@ class BreakHisDemoApp:
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(8, 0))
 
-        # Model decisions list
-        right_frame = ttk.LabelFrame(content_frame, text="Classifier Decisions", padding=10)
+        right_frame = ttk.LabelFrame(
+            content_frame, text="Classifier Decisions (Malignant vs. Benign)", padding=10
+        )
         right_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         self.model_rows: list[tuple[tk.StringVar, tk.Label]] = []
-        for model_name, _ in self.models:
+        for model_name, _ in self.runners:
             row = ttk.Frame(right_frame)
             row.pack(fill=tk.X, pady=4)
 
             ttk.Label(
-                row, text=f"{model_name}:", font=("TkDefaultFont", 10, "bold"), width=28
+                row, text=f"{model_name}:", font=("TkDefaultFont", 10, "bold"), width=24
             ).pack(side=tk.LEFT, anchor=tk.N)
 
             pred_var = tk.StringVar()
             ttk.Label(row, textvariable=pred_var, font=("TkDefaultFont", 10)).pack(
-                side=tk.LEFT, padx=(4, 10)
+                side=tk.LEFT, padx=(4, 12)
             )
 
             status_lbl = tk.Label(row, text="", font=("TkDefaultFont", 10, "bold"))
@@ -245,7 +373,6 @@ class BreakHisDemoApp:
 
             self.model_rows.append((pred_var, status_lbl))
 
-        # Navigation buttons
         btn_frame = ttk.Frame(root, padding=(12, 4, 12, 12))
         btn_frame.pack(fill=tk.X)
 
@@ -255,6 +382,7 @@ class BreakHisDemoApp:
         self.prev_btn = ttk.Button(btn_frame, text="← Previous", command=self.prev_image)
         self.prev_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show_current()
 
     def show_current(self):
@@ -281,17 +409,15 @@ class BreakHisDemoApp:
             f"File: {img_path.name}"
         )
 
-        for (_, model), (pred_var, status_lbl) in zip(self.models, self.model_rows):
-            summary, is_correct = evaluate_model_on_scan(
-                model, batch, true_class, true_subtype, threshold=self.threshold
+        for (_, runner), (pred_var, status_lbl) in zip(self.runners, self.model_rows):
+            summary, is_correct = evaluate_runner_on_scan(
+                runner, batch, true_class, threshold=self.threshold
             )
             pred_var.set(summary)
-            if is_correct is True:
+            if is_correct:
                 status_lbl.configure(text="CORRECT", fg="green")
-            elif is_correct is False:
-                status_lbl.configure(text="INCORRECT", fg="red")
             else:
-                status_lbl.configure(text="N/A", fg="gray")
+                status_lbl.configure(text="INCORRECT", fg="red")
 
     def next_image(self):
         if self.items:
@@ -303,6 +429,10 @@ class BreakHisDemoApp:
             self.idx = (self.idx - 1) % len(self.items)
             self.show_current()
 
+    def on_close(self):
+        self._tmp_ctx.cleanup()
+        self.root.destroy()
+
 
 def main():
     parser = argparse.ArgumentParser(description="Interactive GUI demo for BreaKHis .keras classifiers")
@@ -310,8 +440,13 @@ def main():
         "--models",
         nargs="+",
         type=Path,
-        required=True,
-        help="One or more .keras model files to evaluate on each scan",
+        default=None,
+        help="One or more .keras model files (defaults to fold4_best.keras and fold4_best_hm.keras)",
+    )
+    parser.add_argument(
+        "--all-folds",
+        action="store_true",
+        help="Evaluate all 10 fold checkpoints (fold0_best .. fold4_best_hm) simultaneously",
     )
     parser.add_argument(
         "--images",
@@ -322,8 +457,8 @@ def main():
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.5,
-        help="Probability cutoff for binary malignant predictions",
+        default=None,
+        help="Probability cutoff for malignant predictions (defaults to outputs/threshold.json or 0.5)",
     )
     parser.add_argument(
         "--shuffle",
@@ -338,11 +473,24 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.models:
+        model_paths = args.models
+    elif args.all_folds:
+        model_paths = ALL_FOLD_MODELS
+    else:
+        model_paths = DEFAULT_MIN_MODELS
+
+    threshold = (
+        args.threshold
+        if args.threshold is not None
+        else load_default_threshold(DEFAULT_THRESHOLD_FILE, fallback=0.5)
+    )
+
     items = collect_breakhis_images(args.images, shuffle=args.shuffle, seed=args.seed)
-    models = load_keras_models(args.models)
+    runners, tmp_ctx = load_fast_runners(model_paths)
 
     root = tk.Tk()
-    BreakHisDemoApp(root, models, items, threshold=args.threshold)
+    BreakHisDemoApp(root, runners, tmp_ctx, items, threshold=threshold)
     root.mainloop()
 
 
