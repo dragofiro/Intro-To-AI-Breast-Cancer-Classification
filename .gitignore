@@ -25,3 +25,4 @@ dist-ssr
 .venv/*
 
 outputs/images_uint8_224x336.npy
+digest.txt
